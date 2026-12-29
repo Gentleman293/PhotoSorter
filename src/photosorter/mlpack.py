@@ -14,6 +14,7 @@ import sys
 import threading
 import urllib.request
 import zipfile
+from pathlib import Path
 
 from . import settings
 
@@ -49,7 +50,13 @@ def activate():
     if str(base) not in sys.path:
         sys.path.insert(0, str(base))
     if sys.platform == "win32":
-        folders = [base / "torch" / "lib", *sorted((base / "nvidia").glob("*/bin"))]
+        # base - на случай DLL в корне пакета; _MEIPASS - папка сборки
+        # (там лежит python3.dll, нужный safetensors и tokenizers).
+        folders = [base, base / "torch" / "lib",
+                   *sorted((base / "nvidia").glob("*/bin"))]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            folders.append(Path(meipass))
         for folder in folders:
             if folder.is_dir():
                 _dll_handles.append(os.add_dll_directory(str(folder)))

@@ -19,6 +19,16 @@ from PyInstaller.utils.hooks import collect_submodules
 
 datas, binaries, hiddenimports = [], [], []
 
+# safetensors и tokenizers из пакета нейросети собраны как abi3-расширения и
+# импортируют python3.dll (стабильный ABI). PyInstaller копирует только
+# python312.dll, поэтому python3.dll нужно добавить в сборку вручную.
+if os.name == "nt":
+    python3_dll = Path(sys.base_prefix) / "python3.dll"
+    if not python3_dll.is_file():
+        raise SystemExit(f"Не найден {python3_dll}: нужен python3.dll для "
+                         "расширений safetensors/tokenizers")
+    binaries.append((str(python3_dll), "."))
+
 # torch и transformers лежат отдельно (папка ml) и во время работы импортируют
 # модули, которых PyInstaller не видит: стандартную библиотеку (timeit,
 # unittest.mock ...), а также numpy и Pillow из самой программы.
