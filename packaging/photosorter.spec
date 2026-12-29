@@ -12,7 +12,18 @@ from PyInstaller.utils.hooks import collect_all
 here = Path(SPECPATH)
 full = os.environ.get("PHOTOSORTER_FULL") == "1"
 
+import sys
+
 datas, binaries, hiddenimports = [], [], []
+
+# torch и transformers импортируют стандартные модули (например, timeit),
+# которые PyInstaller не видит статически. Включаем всю стандартную библиотеку,
+# кроме модулей, которые ломают сборку или не нужны программе.
+SKIP_STDLIB = {"this", "antigravity", "__hello__", "__phello__", "lib2to3"}
+hiddenimports += sorted(
+    m for m in sys.stdlib_module_names
+    if m not in SKIP_STDLIB and not m.startswith(("idlelib", "turtledemo", "test"))
+)
 excludes = ["pytest", "IPython", "matplotlib", "scipy", "pandas"]
 if full:
     for package in ("torch", "torchvision", "transformers", "tokenizers",

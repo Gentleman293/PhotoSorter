@@ -62,7 +62,7 @@ def main(out_dir):
     manifest = {"version": VERSION, "sha256": sha256_file(archive), "parts": parts}
     archive.unlink()
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print("Готово:", ", ".join(p["name"] for p in parts))
+    print("Done:", ", ".join(p["name"] for p in parts))
 
 
 if __name__ == "__main__":
