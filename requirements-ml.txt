@@ -1,0 +1,6 @@
+# Нейросеть. Для видеокарт NVIDIA RTX 50-й серии нужен PyTorch 2.7+ со сборкой CUDA 12.8:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+-r requirements.txt
+torch>=2.2
+torchvision
+transformers>=4.40

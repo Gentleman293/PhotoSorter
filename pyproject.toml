@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photosorter"
+dynamic = ["version"]
+description = "Сортировка фото по папкам-категориям: вручную, по названию файла и нейросетью"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Поспелов А.М." }]
+keywords = ["photos", "sorting", "image-classification", "tkinter"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications",
+    "Environment :: Win32 (MS Windows)",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics",
+]
+dependencies = [
+    "pillow>=10",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+ml = ["torch>=2.2", "torchvision", "transformers>=4.40"]
+dev = ["pytest>=8", "ruff"]
+build = ["pyinstaller>=6"]
+
+[project.gui-scripts]
+photosorter = "photosorter.__main__:main"
+
+[project.scripts]
+photosorter-cli = "photosorter.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "photosorter.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gui: тесты окна (нужен дисплей, в Linux - xvfb)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]
