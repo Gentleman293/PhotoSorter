@@ -12,18 +12,33 @@ from PyInstaller.utils.hooks import collect_all
 here = Path(SPECPATH)
 full = os.environ.get("PHOTOSORTER_FULL") == "1"
 
+import importlib.util
 import sys
+
+from PyInstaller.utils.hooks import collect_submodules
 
 datas, binaries, hiddenimports = [], [], []
 
-# torch и transformers импортируют стандартные модули (например, timeit),
-# которые PyInstaller не видит статически. Включаем всю стандартную библиотеку,
-# кроме модулей, которые ломают сборку или не нужны программе.
-SKIP_STDLIB = {"this", "antigravity", "__hello__", "__phello__", "lib2to3"}
-hiddenimports += sorted(
-    m for m in sys.stdlib_module_names
-    if m not in SKIP_STDLIB and not m.startswith(("idlelib", "turtledemo", "test"))
-)
+# torch и transformers лежат отдельно (папка ml) и во время работы импортируют
+# модули, которых PyInstaller не видит: стандартную библиотеку (timeit,
+# unittest.mock ...), а также numpy и Pillow из самой программы.
+# Поэтому включаем их целиком, вместе со вложенными модулями.
+SKIP_STDLIB = {"this", "antigravity", "__hello__", "__phello__", "lib2to3",
+               "idlelib", "turtledemo", "test"}
+
+
+def not_a_test(name):
+    return not any(part in ("test", "tests", "idle_test") for part in name.split("."))
+
+
+for module in sorted(sys.stdlib_module_names) + ["numpy", "PIL"]:
+    if module in SKIP_STDLIB:
+        continue
+    hiddenimports.append(module)
+    spec = importlib.util.find_spec(module)
+    if spec is not None and spec.submodule_search_locations:
+        hiddenimports += collect_submodules(module, filter=not_a_test)
+
 excludes = ["pytest", "IPython", "matplotlib", "scipy", "pandas"]
 if full:
     for package in ("torch", "torchvision", "transformers", "tokenizers",
