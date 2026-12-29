@@ -1,15 +1,25 @@
-import functools
 import hashlib
-import http.server
+import io
 import json
-import shutil
 import sys
 import threading
+import urllib.error
 import zipfile
 
 import pytest
 
 from photosorter import mlpack
+
+BASE = "https://example.invalid/pack"
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
 
 @pytest.fixture(autouse=True)
@@ -19,17 +29,23 @@ def small_disk_requirement(monkeypatch):
 
 
 @pytest.fixture
-def server(tmp_path):
+def server(tmp_path, monkeypatch):
+    """Вместо сети: urlopen отдаёт файлы из папки served по имени из адреса.
+
+    Настоящий HTTP-сервер в тестах не используется: на раннерах Windows
+    он аварийно завершал процесс.
+    """
     served = tmp_path / "served"
     served.mkdir()
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler,
-                                directory=str(served))
-    handler_class = type("Quiet", (handler.func,), {"log_message": lambda *a: None})
-    httpd = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(handler_class, directory=str(served)))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield served, f"http://127.0.0.1:{httpd.server_address[1]}"
-    httpd.shutdown()
+
+    def fake_urlopen(url, timeout=None):
+        path = served / url.rsplit("/", 1)[-1]
+        if not path.is_file():
+            raise urllib.error.HTTPError(url, 404, "нет файла", None, None)
+        return FakeResponse(path.read_bytes())
+
+    monkeypatch.setattr(mlpack.urllib.request, "urlopen", fake_urlopen)
+    return served, BASE
 
 
 def sha(data):
@@ -60,6 +76,12 @@ def test_fetch_manifest(server, tmp_path):
     manifest = make_pack(served, tmp_path)
     (served / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     assert mlpack.fetch_manifest(f"{base}/manifest.json") == manifest
+
+
+def test_fetch_manifest_missing_file(server):
+    served, base = server
+    with pytest.raises(urllib.error.HTTPError):
+        mlpack.fetch_manifest(f"{base}/absent.json")
 
 
 def test_install_then_activate(server, tmp_path, home):
@@ -105,4 +127,3 @@ def test_uninstall_removes_pack(server, tmp_path, home):
     mlpack.install(make_pack(served, tmp_path), base=base)
     mlpack.uninstall()
     assert not mlpack.is_installed() and not mlpack.ml_dir().exists()
-    shutil.rmtree(home / "ml", ignore_errors=True)
