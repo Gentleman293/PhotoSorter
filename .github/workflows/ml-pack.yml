@@ -17,6 +17,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Сборка пакета
+        env:
+          PYTHONUTF8: "1"
         run: python packaging/build_ml_pack.py dist_ml
       - name: Публикация
         uses: softprops/action-gh-release@v2
