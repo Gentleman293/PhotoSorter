@@ -1,0 +1,26 @@
+name: ML pack
+
+# Запускается при теге ml-v1.1.0: собирает пакет нейросети и публикует его частями
+on:
+  push:
+    tags: ["ml-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Сборка пакета
+        run: python packaging/build_ml_pack.py dist_ml
+      - name: Публикация
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist_ml/ml-*.zip.*
+            dist_ml/manifest.json

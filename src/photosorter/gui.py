@@ -103,7 +103,7 @@ class StartFrame(ttk.Frame):
         if not self.neural:
             box.state(["disabled"])
             ttk.Label(self, text="Нейросеть не установлена: "
-                      "pip install photosorter[ml]",
+                      "нажмите «Установить нейросеть»",
                       foreground="gray").grid(row=5, column=1, columnspan=2,
                                               sticky="e")
         row = ttk.Frame(self)
@@ -121,6 +121,11 @@ class StartFrame(ttk.Frame):
         self.train_button.pack(side="left", padx=8)
         if not self.neural:
             self.train_button.state(["disabled"])
+        self.ml_button = ttk.Button(buttons, text="Установить нейросеть",
+                                    command=self.install_ml)
+        self.ml_button.pack(side="left", padx=8)
+        if self.neural:
+            self.ml_button.state(["disabled"])
         ttk.Button(buttons, text="О программе", command=self.about).pack(
             side="right")
 
@@ -181,6 +186,9 @@ class StartFrame(ttk.Frame):
                                  "с категориями.")
             return
         TrainWindow(self.root, root_dir)
+
+    def install_ml(self):
+        MLInstallWindow(self.root)
 
     def about(self):
         messagebox.showinfo(
@@ -266,6 +274,85 @@ class TrainWindow(tk.Toplevel):
                                        "Остановить обучение и закрыть окно?"):
                 return
             self.stop.set()
+        self.destroy()
+
+
+class MLInstallWindow(tk.Toplevel):
+    """Загрузка и установка пакета нейросети с GitHub."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Установка нейросети")
+        self.geometry("640x400")
+        self.events = queue.Queue()
+        self.cancel = threading.Event()
+        self.thread = None
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        self.start_button = ttk.Button(top, text="Установить", command=self.begin)
+        self.start_button.pack(side="left")
+        self.stop_button = ttk.Button(top, text="Отменить",
+                                      command=self.cancel.set, state="disabled")
+        self.stop_button.pack(side="left", padx=8)
+        self.status = ttk.Label(top, text="")
+        self.status.pack(side="left", padx=8)
+        ttk.Label(self, foreground="gray", wraplength=600, text=(
+            "Загрузится около 3,5 ГБ, на диске с профилем нужно около 14 ГБ свободно "
+            "и интернет. Драйвер видеокарты NVIDIA должен быть установлен отдельно.")
+        ).pack(fill="x", padx=8)
+        self.text = tk.Text(self, height=12, wrap="word", state="disabled")
+        self.text.pack(fill="both", expand=True, padx=8, pady=8)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+    def write(self, line):
+        self.text.config(state="normal")
+        self.text.insert("end", line + "\n")
+        self.text.see("end")
+        self.text.config(state="disabled")
+
+    def begin(self):
+        from . import mlpack
+
+        self.cancel.clear()
+        self.start_button.state(["disabled"])
+        self.stop_button.config(state="normal")
+
+        def work():
+            try:
+                manifest = mlpack.fetch_manifest()
+                mlpack.install(manifest, progress=self.events.put, cancel=self.cancel)
+                self.events.put("Готово. Перезапустите программу, чтобы включить нейросеть.")
+            except mlpack.Cancelled:
+                self.events.put("Установка отменена.")
+            except Exception as error:
+                log.exception("Установка нейросети не удалась")
+                self.events.put(f"Ошибка: {error}")
+
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+        self.poll()
+
+    def poll(self):
+        try:
+            while True:
+                line = self.events.get_nowait()
+                if line.startswith("Загрузка:"):
+                    self.status.config(text=line)
+                else:
+                    self.write(line)
+        except queue.Empty:
+            pass
+        if self.thread.is_alive():
+            self.after(200, self.poll)
+        else:
+            self.stop_button.config(state="disabled")
+
+    def close(self):
+        if self.thread and self.thread.is_alive():
+            if not messagebox.askyesno("Установка идёт", "Отменить установку?"):
+                return
+            self.cancel.set()
         self.destroy()
 
 

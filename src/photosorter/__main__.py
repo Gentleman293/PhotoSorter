@@ -27,6 +27,9 @@ def main(argv=None):
     from . import settings
 
     settings.setup_logging()
+    from . import mlpack
+
+    mlpack.activate()  # до импорта torch
     if args.train:
         if not args.root:
             print("Для --train укажите --root", file=sys.stderr)
