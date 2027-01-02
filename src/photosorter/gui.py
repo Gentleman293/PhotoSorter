@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox
 
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
-from . import __version__, core, recognition, settings
+from . import __version__, core, mlpack, recognition, settings
 from .glass import (
     ACCENT_DARK,
     BASE,
@@ -24,13 +24,19 @@ from .glass import (
     GlassLabel,
     GlassToggle,
     PhotoView,
-    apply_window_style,
+    apply_rounded_region,
     aurora_background,
+    bind_drag,
+    bind_move_resize,
+    center_window,
     dpi_scale,
     draw_glass_panel,
     draw_orb,
     draw_pill,
+    fit_text,
     load_font,
+    make_frameless,
+    minimize_window,
     rounded_photo,
     tk_font,
     wrap_text,
@@ -119,11 +125,11 @@ class StartFrame(tk.Canvas):
         self.pack(fill="both", expand=True)
         root.title(APP_TITLE)
         root.configure(bg=BASE)
-        apply_window_style(root)
+        make_frameless(root)
         self.s = _fit_scale(self, 820, 660)
-        geometry = f"{int(round(820 * self.s))}x{int(round(660 * self.s))}"
-        root.geometry(geometry)
-        root.minsize(int(round(820 * self.s)), int(round(660 * self.s)))
+        win_w, win_h = int(round(820 * self.s)), int(round(660 * self.s))
+        center_window(root, win_w, win_h)
+        root.minsize(win_w, win_h)
 
         self.root_var = tk.StringVar(value=cfg.root_dir)
         self.inbox_var = tk.StringVar(value=cfg.inbox_dir)
@@ -148,14 +154,20 @@ class StartFrame(tk.Canvas):
                                         style="primary", scale=self.s)
         self.train_button = GlassButton(self, "Дообучить модель...", self.train,
                                         scale=self.s)
-        self.ml_button = GlassButton(self, "Установить нейросеть",
-                                     self.install_ml, scale=self.s)
+        ml_text = ("Управление нейросетью" if mlpack.is_installed()
+                   else "Установить нейросеть")
+        self.ml_button = GlassButton(self, ml_text, self.install_ml, scale=self.s)
         self.about_button = GlassButton(self, "О программе", self.about,
                                         style="ghost", scale=self.s)
+        self.min_button = GlassButton(
+            self, "\u2212", lambda: minimize_window(self.root),
+            style="secondary", font_size=17, radius=16, focusable=False,
+            scale=self.s)
+        self.close_button = GlassButton(
+            self, "\u00d7", self.root.destroy, style="secondary",
+            font_size=17, radius=16, focusable=False, scale=self.s)
         if not self.neural:
             self.train_button.state(["disabled"])
-        if self.neural:
-            self.ml_button.state(["disabled"])
 
         self._chrome = None
         self._chrome_photo = None
@@ -163,6 +175,8 @@ class StartFrame(tk.Canvas):
         self._job = None
         self._last_size = (0, 0)
         self.bind("<Configure>", self._on_configure)
+        bind_drag(self, root)
+        self.after(120, self.root.focus_force)
 
     def destroy(self):
         if self._job is not None:
@@ -191,10 +205,10 @@ class StartFrame(tk.Canvas):
             return
         s = self.s
         chrome = aurora_background(w, h)
-        m = int(round(18 * s))
-        px0, py0, px1, py1 = m, m, w - m, h - m
-        draw_glass_panel(chrome, (px0, py0, px1, py1), int(round(34 * s)),
-                         frost=168, blur=int(round(28 * s)), sheen=64)
+        px0, py0, px1, py1 = 0, 0, w, h
+        draw_glass_panel(chrome, (0, 0, w, h), int(round(34 * s)),
+                         frost=168, blur=int(round(28 * s)), sheen=64,
+                         shadow=False)
         left = px0 + int(round(40 * s))
         right = px1 - int(round(40 * s))
         row_h = int(round(46 * s))
@@ -213,12 +227,21 @@ class StartFrame(tk.Canvas):
         _draw(chrome, (left + s, Y(69)),
               "Раскладывайте фотографии по категориям — вручную или с нейросетью",
               f_sub, MUTED)
+        # Кнопки управления окном в шапке панели
+        ctrl = int(round(32 * s))
+        ctrl_gap = int(round(8 * s))
+        ctrl_y = Y(22)
+        close_x = right - ctrl
+        min_x = close_x - ctrl_gap - ctrl
+        _place(self.min_button, chrome, (min_x, ctrl_y, ctrl, ctrl))
+        _place(self.close_button, chrome, (close_x, ctrl_y, ctrl, ctrl))
         ver = f"v{__version__}"
         chip_w = f_chip.getlength(ver) + 24 * s
         chip_h = 28 * s
-        chip = (right - chip_w, Y(30), right, Y(30) + chip_h)
+        chip_right = min_x - 14 * s
+        chip = (chip_right - chip_w, Y(24), chip_right, Y(24) + chip_h)
         draw_pill(chrome, chip, chip_h / 2, alpha=110, border_alpha=180)
-        _draw(chrome, (right - chip_w / 2, Y(30) + chip_h / 2), ver, f_chip,
+        _draw(chrome, (chip_right - chip_w / 2, Y(24) + chip_h / 2), ver, f_chip,
               ACCENT_DARK, "mm")
 
         # Поля и кнопки обзора
@@ -285,9 +308,10 @@ class StartFrame(tk.Canvas):
         train_w = width_of("Дообучить модель...", 40)
         _place(self.train_button, chrome, (x, btn_y, train_w, btn_h))
         x += train_w + 12 * s
-        ml_w = width_of("Установить нейросеть", 40)
+        ml_w = width_of(self.ml_button._text, 40)
         _place(self.ml_button, chrome, (x, btn_y, ml_w, btn_h))
 
+        apply_rounded_region(self.root, 34 * s)
         self._chrome = chrome
         self._chrome_photo = ImageTk.PhotoImage(chrome)
         if self._bg_item is None:
@@ -337,7 +361,8 @@ class StartFrame(tk.Canvas):
             root_dir=root_dir, inbox_dir=inbox_dir,
             by_name=self.name_var.get(),
             use_neural=self.neural_var.get(),
-            auto_delay_ms=max(1, min(delay, 5000)))
+            auto_delay_ms=max(1, min(delay, 5000)),
+            ml_parent=self.cfg.ml_parent)
         cfg.save()
         return cfg
 
@@ -356,7 +381,32 @@ class StartFrame(tk.Canvas):
         TrainWindow(self.root, root_dir)
 
     def install_ml(self):
-        MLInstallWindow(self.root)
+        MLInstallWindow(self.root, on_change=self._ml_changed)
+
+    def _ml_changed(self):
+        was_neural = self.neural
+        installed = mlpack.is_installed()
+        ok = installed and neural_available()
+        if installed and not ok:
+            try:
+                ok = mlpack.activate() and neural_available()
+            except Exception:
+                ok = False
+        self.neural = bool(ok)
+        if not self.neural:
+            self.neural_var.set(False)
+        elif not was_neural:
+            self.neural_var.set(True)
+        self.neural_toggle.set_enabled(self.neural)
+        self.ml_button.config(
+            text="Управление нейросетью" if installed
+            else "Установить нейросеть")
+        if self.neural:
+            self.train_button.state(["!disabled"])
+        else:
+            self.train_button.state(["disabled"])
+        self.cfg.ml_parent = settings.Settings.load().ml_parent
+        self._rebuild()
 
     def about(self):
         messagebox.showinfo(
@@ -375,13 +425,14 @@ class TrainWindow(tk.Toplevel):
         self.root_dir = root_dir
         self.title("Дообучение нейросети")
         self.configure(bg=BASE)
-        apply_window_style(self)
+        make_frameless(self)
         self.events = queue.Queue()
         self.stop = threading.Event()
         self.thread = None
         self.s = _fit_scale(self, 760, 520)
-        self.geometry(f"{int(round(760 * self.s))}x{int(round(520 * self.s))}")
-        self.minsize(int(round(760 * self.s)), int(round(520 * self.s)))
+        win_w, win_h = int(round(760 * self.s)), int(round(520 * self.s))
+        center_window(self, win_w, win_h, parent=parent)
+        self.minsize(win_w, win_h)
         s = self.s
         self.bg = tk.Canvas(self, bg=BASE, highlightthickness=0, bd=0)
         self.bg.pack(fill="both", expand=True)
@@ -391,6 +442,12 @@ class TrainWindow(tk.Toplevel):
         self.stop_button = GlassButton(self.bg, "Остановить", self.stop.set,
                                        scale=self.s)
         self.stop_button.state(["disabled"])
+        self.min_button = GlassButton(
+            self.bg, "\u2212", lambda: minimize_window(self), style="secondary",
+            font_size=17, radius=16, focusable=False, scale=self.s)
+        self.close_button = GlassButton(
+            self.bg, "\u00d7", self.close, style="secondary", font_size=17,
+            radius=16, focusable=False, scale=self.s)
         self.text = tk.Text(
             self.bg, height=18, wrap="word", state="disabled", relief="flat",
             bd=0, highlightthickness=0, font=tk_font(self.bg, 12.5 * s),
@@ -402,7 +459,9 @@ class TrainWindow(tk.Toplevel):
         self._job = None
         self._last_size = (0, 0)
         self.bg.bind("<Configure>", self._on_configure)
+        bind_drag(self.bg, self)
         self.protocol("WM_DELETE_WINDOW", self.close)
+        self.after(120, self.focus_force)
 
     def destroy(self):
         if self._job is not None:
@@ -434,6 +493,7 @@ class TrainWindow(tk.Toplevel):
         draw_glass_panel(chrome, (m, m, w - m, h - m), int(round(32 * s)),
                          frost=168, blur=int(round(26 * s)), sheen=60)
         left = m + int(round(40 * s))
+        right = w - m - int(round(40 * s))
         f_title = load_font(21 * s, "semibold")
         f_hint = load_font(12.5 * s, "regular")
         f_btn = load_font(13.5 * s, "semibold")
@@ -441,6 +501,11 @@ class TrainWindow(tk.Toplevel):
         _draw(chrome, (left, m + 64 * s),
               "Нужна видеокарта NVIDIA; на процессоре обучение идёт очень долго.",
               f_hint, MUTED)
+        ctrl = int(round(32 * s))
+        close_x = right - ctrl
+        min_x = close_x - int(round(8 * s)) - ctrl
+        _place(self.min_button, chrome, (min_x, m + 16 * s, ctrl, ctrl))
+        _place(self.close_button, chrome, (close_x, m + 16 * s, ctrl, ctrl))
         by = m + 98 * s
         bh = int(round(44 * s))
         bw1 = int(round(f_btn.getlength("Начать обучение") + 52 * s))
@@ -462,6 +527,7 @@ class TrainWindow(tk.Toplevel):
                                                  image=self._chrome_photo)
         else:
             self.bg.itemconfigure(self._bg_item, image=self._chrome_photo)
+        apply_rounded_region(self, 32 * s)
         self._last_size = (w, h)
 
     def write(self, line):
@@ -516,31 +582,50 @@ class TrainWindow(tk.Toplevel):
 
 
 class MLInstallWindow(tk.Toplevel):
-    """Загрузка и установка пакета нейросети с GitHub."""
+    """Нейросеть: выбор папки, установка, удаление."""
 
-    def __init__(self, parent):
+    DESIGN_W, DESIGN_H = 780, 580
+
+    def __init__(self, parent, on_change=None):
         super().__init__(parent)
-        self.title("Установка нейросети")
+        self.on_change = on_change
+        self.title("Нейросеть")
         self.configure(bg=BASE)
-        apply_window_style(self)
+        make_frameless(self)
         self.events = queue.Queue()
         self.cancel = threading.Event()
         self.thread = None
-        self.s = _fit_scale(self, 720, 480)
-        self.geometry(f"{int(round(720 * self.s))}x{int(round(480 * self.s))}")
-        self.minsize(int(round(720 * self.s)), int(round(480 * self.s)))
+        self.s = _fit_scale(self, self.DESIGN_W, self.DESIGN_H)
+        win_w = int(round(self.DESIGN_W * self.s))
+        win_h = int(round(self.DESIGN_H * self.s))
+        center_window(self, win_w, win_h, parent=parent)
+        self.minsize(win_w, win_h)
         s = self.s
         self.bg = tk.Canvas(self, bg=BASE, highlightthickness=0, bd=0)
         self.bg.pack(fill="both", expand=True)
         self.start_button = GlassButton(self.bg, "Установить", self.begin,
-                                        style="primary", scale=self.s)
+                                        style="primary", scale=s)
         self.stop_button = GlassButton(self.bg, "Отменить", self.cancel.set,
-                                       scale=self.s)
+                                       scale=s)
         self.stop_button.state(["disabled"])
-        self.status = GlassLabel(self.bg, "", font_size=13, color=MUTED,
-                                 scale=self.s)
+        self.browse_button = GlassButton(self.bg, "Обзор...",
+                                         self.browse_folder, scale=s)
+        self.default_button = GlassButton(self.bg, "По умолчанию",
+                                          self.use_default, style="secondary",
+                                          scale=s)
+        self.delete_button = GlassButton(self.bg, "Удалить нейросеть",
+                                         self.delete_ml, style="danger",
+                                         scale=s)
+        self.min_button = GlassButton(
+            self.bg, "\u2212", lambda: minimize_window(self), style="secondary",
+            font_size=17, radius=16, focusable=False, scale=s)
+        self.close_button = GlassButton(
+            self.bg, "\u00d7", self.close, style="secondary", font_size=17,
+            radius=16, focusable=False, scale=s)
+        self.status = GlassLabel(self.bg, "", font_size=13.5, color=TEXT,
+                                 semibold=True, scale=s)
         self.text = tk.Text(
-            self.bg, height=12, wrap="word", state="disabled", relief="flat",
+            self.bg, height=10, wrap="word", state="disabled", relief="flat",
             bd=0, highlightthickness=0, font=tk_font(self.bg, 12.5 * s),
             fg="#202A44", bg="#F2F5FC", padx=int(14 * s), pady=int(10 * s),
             spacing1=int(2 * s), spacing3=int(2 * s))
@@ -550,7 +635,18 @@ class MLInstallWindow(tk.Toplevel):
         self._job = None
         self._last_size = (0, 0)
         self.bg.bind("<Configure>", self._on_configure)
+        bind_drag(self.bg, self)
         self.protocol("WM_DELETE_WINDOW", self.close)
+        self._update_status()
+        self.write("Здесь появится ход установки и удаления.")
+        self.after(120, self.focus_force)
+
+    def _update_status(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.status.config(
+            text="Нейросеть установлена" if mlpack.is_installed()
+            else "Нейросеть не установлена")
 
     def destroy(self):
         if self._job is not None:
@@ -586,31 +682,103 @@ class MLInstallWindow(tk.Toplevel):
         f_title = load_font(21 * s, "semibold")
         f_hint = load_font(12.5 * s, "regular")
         f_btn = load_font(13.5 * s, "semibold")
-        _draw(chrome, (left, m + 24 * s), "Установка нейросети", f_title)
-        hint = ("Загрузится около 3,5 ГБ, на диске с профилем нужно около "
-                "14 ГБ свободно и интернет. Драйвер видеокарты NVIDIA должен "
-                "быть установлен отдельно.")
+        f_label = load_font(13.5 * s, "semibold")
+        f_path = load_font(12.5 * s, "regular")
+        _draw(chrome, (left, m + 22 * s), "Нейросеть", f_title)
+        ctrl = int(round(32 * s))
+        close_x = right - ctrl
+        min_x = close_x - int(round(8 * s)) - ctrl
+        _place(self.min_button, chrome, (min_x, m + 16 * s, ctrl, ctrl))
+        _place(self.close_button, chrome, (close_x, m + 16 * s, ctrl, ctrl))
+
         y = m + 62 * s
+        status_h = int(round(26 * s))
+        _place(self.status, chrome,
+               (left, y, right - left - int(round(100 * s)), status_h))
+        y += status_h + int(round(4 * s))
+        installed = mlpack.is_installed()
+        busy = bool(self.thread and self.thread.is_alive())
         line_h = int(round(12.5 * s * 1.45))
-        for line in wrap_text(hint, f_hint, right - left):
-            _draw(chrome, (left, y), line, f_hint, MUTED)
+        if not installed:
+            hint = ("Загрузится около 3,5 ГБ; на диске с профилем нужно около "
+                    "14 ГБ свободно и интернет. Драйвер видеокарты NVIDIA "
+                    "должен быть установлен отдельно.")
+            for line in wrap_text(hint, f_hint, right - left):
+                _draw(chrome, (left, y), line, f_hint, MUTED)
+                y += line_h
+            y += int(round(8 * s))
+
+        # Папка установки
+        target = mlpack.ml_dir()
+        row_h = int(round(38 * s))
+        _draw(chrome, (left, y + row_h / 2), "Папка установки:", f_label,
+              TEXT, "lm")
+        browse_w = int(round(f_btn.getlength("Обзор...") + 44 * s))
+        default_w = int(round(f_btn.getlength("По умолчанию") + 38 * s))
+        if installed or busy:
+            self.browse_button.place_forget()
+            self.default_button.place_forget()
+        else:
+            bx = right - default_w - int(round(10 * s)) - browse_w
+            _place(self.browse_button, chrome, (bx, y, browse_w, row_h))
+            _place(self.default_button, chrome,
+                   (right - default_w, y, default_w, row_h))
+        y += row_h + int(round(6 * s))
+        path_lines = wrap_text(str(target), f_path, right - left)
+        if len(path_lines) > 3:
+            path_lines = path_lines[:3]
+            path_lines[-1] = fit_text(f_path, path_lines[-1] + "…",
+                                      right - left)
+        for line in path_lines:
+            _draw(chrome, (left, y), line, f_path, TEXT)
             y += line_h
-        by = y + 14 * s
+        if installed:
+            _draw(chrome, (left, y + int(round(4 * s))),
+                  "Чтобы выбрать другую папку, сначала удалите нейросеть.",
+                  f_hint, HINT)
+            y += line_h + int(round(6 * s))
+        y += int(round(10 * s))
+
+        # Кнопки действий
         bh = int(round(44 * s))
-        bw1 = int(round(f_btn.getlength("Установить") + 52 * s))
-        bw2 = int(round(f_btn.getlength("Отменить") + 44 * s))
-        _place(self.start_button, chrome, (left, by, bw1, bh))
-        _place(self.stop_button, chrome, (left + bw1 + 10 * s, by, bw2, bh))
-        sy = by + bh + 10 * s
-        _place(self.status, chrome, (left, sy, right - left, 28 * s))
-        card = (m + int(round(28 * s)), sy + 28 * s + 8 * s,
+        gap = int(round(10 * s))
+        if installed:
+            self.start_button.place_forget()
+            self.stop_button.place_forget()
+            delete_w = int(round(f_btn.getlength("Удалить нейросеть")
+                                 + 54 * s))
+            _place(self.delete_button, chrome, (left, y, delete_w, bh))
+            _draw(chrome, (left + delete_w + int(round(14 * s)),
+                           y + bh / 2),
+                  "Освободит около 3,5 ГБ на диске", f_hint, MUTED, "lm")
+        else:
+            self.delete_button.place_forget()
+            bw1 = int(round(f_btn.getlength("Установить") + 52 * s))
+            bw2 = int(round(f_btn.getlength("Отменить") + 44 * s))
+            _place(self.start_button, chrome, (left, y, bw1, bh))
+            _place(self.stop_button, chrome,
+                   (left + bw1 + gap, y, bw2, bh))
+            if not busy:
+                _draw(chrome, (left + bw1 + gap + bw2
+                               + int(round(14 * s)), y + bh / 2),
+                      "В выбранную папку будет создана PhotoSorter-ML",
+                      f_hint, MUTED, "lm")
+        y += bh + int(round(14 * s))
+
+        # Журнал
+        card = (m + int(round(28 * s)), y,
                 w - m - int(round(28 * s)), h - m - int(round(28 * s)))
-        draw_glass_panel(chrome, card, int(round(20 * s)), frost=150,
-                         blur=int(round(20 * s)), shadow=False, sheen=40)
-        pad = int(round(14 * s))
-        _place(self.text, chrome, (card[0] + pad, card[1] + pad,
-                                   card[2] - card[0] - 2 * pad,
-                                   card[3] - card[1] - 2 * pad))
+        if card[3] - card[1] > int(round(60 * s)):
+            draw_glass_panel(chrome, card, int(round(20 * s)), frost=150,
+                             blur=int(round(20 * s)), shadow=False, sheen=40)
+            pad = int(round(12 * s))
+            _place(self.text, chrome,
+                   (card[0] + pad, card[1] + pad,
+                    card[2] - card[0] - 2 * pad,
+                    card[3] - card[1] - 2 * pad))
+        else:
+            self.text.place_forget()
+
         self._chrome = chrome
         self._chrome_photo = ImageTk.PhotoImage(chrome)
         if self._bg_item is None:
@@ -618,6 +786,7 @@ class MLInstallWindow(tk.Toplevel):
                                                  image=self._chrome_photo)
         else:
             self.bg.itemconfigure(self._bg_item, image=self._chrome_photo)
+        apply_rounded_region(self, 32 * s)
         self._last_size = (w, h)
 
     def write(self, line):
@@ -626,19 +795,77 @@ class MLInstallWindow(tk.Toplevel):
         self.text.see("end")
         self.text.config(state="disabled")
 
-    def begin(self):
-        from . import mlpack
+    def browse_folder(self):
+        if mlpack.is_installed() or (self.thread and self.thread.is_alive()):
+            return
+        parent = mlpack.ml_parent()
+        initial = str(parent or settings.data_dir())
+        path = filedialog.askdirectory(
+            parent=self,
+            title="Куда установить нейросеть (в папке будет создана "
+                  "PhotoSorter-ML)",
+            initialdir=initial)
+        if path:
+            target = mlpack.set_ml_parent(path)
+            self.write(f"Папка установки: {target}")
+            self._rebuild()
+            self._notify_parent()
 
+    def use_default(self):
+        if mlpack.is_installed() or (self.thread and self.thread.is_alive()):
+            return
+        target = mlpack.set_ml_parent(None)
+        self.write(f"Папка установки: {target}")
+        self._rebuild()
+        self._notify_parent()
+
+    def _notify_parent(self):
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                log.exception("Не удалось обновить стартовое окно")
+
+    def delete_ml(self):
+        if self.thread and self.thread.is_alive():
+            return
+        if not mlpack.is_installed():
+            self._after_change()
+            return
+        target = mlpack.ml_dir()
+        if not messagebox.askyesno(
+                "Удалить нейросеть",
+                "Удалить установленную нейросеть?\n\n"
+                f"{target}\n\n"
+                "Будет освобождено около 3,5 ГБ. Дообученная модель и кэш "
+                "останутся."):
+            return
+        try:
+            mlpack.uninstall()
+        except Exception as error:
+            log.exception("Не удалось удалить нейросеть")
+            self.write(f"Ошибка удаления: {error}")
+            messagebox.showerror("Не удалось удалить", str(error))
+            return
+        self.write(f"Нейросеть удалена: {target}")
+        self._after_change()
+
+    def begin(self):
+        if self.thread and self.thread.is_alive():
+            return
+        if mlpack.is_installed():
+            return
         self.cancel.clear()
         self.start_button.state(["disabled"])
         self.stop_button.config(state="normal")
+        self.status.config(text="Подготовка...")
 
         def work():
             try:
                 manifest = mlpack.fetch_manifest()
                 mlpack.install(manifest, progress=self.events.put,
                                cancel=self.cancel)
-                self.events.put("Готово. Перезапустите программу, чтобы включить нейросеть.")
+                self.events.put("Готово. Нейросеть установлена.")
             except mlpack.Cancelled:
                 self.events.put("Установка отменена.")
             except Exception as error:
@@ -651,6 +878,11 @@ class MLInstallWindow(tk.Toplevel):
 
     def poll(self):
         try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
             while True:
                 line = self.events.get_nowait()
                 if line.startswith("Загрузка:"):
@@ -659,10 +891,20 @@ class MLInstallWindow(tk.Toplevel):
                     self.write(line)
         except queue.Empty:
             pass
-        if self.thread.is_alive():
+        if self.thread and self.thread.is_alive():
             self.after(200, self.poll)
-        else:
-            self.stop_button.config(state="disabled")
+            return
+        self.stop_button.config(state="disabled")
+        self._after_change()
+
+    def _after_change(self):
+        self._update_status()
+        self._rebuild()
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                log.exception("Не удалось обновить стартовое окно")
 
     def close(self):
         if self.thread and self.thread.is_alive():
@@ -698,11 +940,13 @@ class SorterApp:
 
         root.title(APP_TITLE)
         root.configure(bg=BASE)
-        apply_window_style(root)
+        make_frameless(root)
         self.scale = _fit_scale(root, 980, 790)
         s = self.scale
-        root.geometry(f"{int(round(980 * s))}x{int(round(790 * s))}")
-        root.minsize(int(round(900 * s)), int(round(520 * s)))
+        win_w, win_h = int(round(980 * s)), int(round(790 * s))
+        center_window(root, win_w, win_h)
+        min_w, min_h = int(round(900 * s)), int(round(520 * s))
+        root.minsize(min_w, min_h)
         self.bg_canvas = tk.Canvas(root, bg=BASE, highlightthickness=0, bd=0)
         self.bg_canvas.pack(fill="both", expand=True)
 
@@ -729,6 +973,13 @@ class SorterApp:
         self.smart_button = GlassButton(
             self.bg_canvas, "Авто по нейросети (N)", style="category",
             font_size=14, command=self.toggle_smart, focusable=False, scale=s)
+        self.min_button = GlassButton(
+            self.bg_canvas, "\u2212", lambda: minimize_window(self.root),
+            style="secondary", font_size=17, radius=16, focusable=False,
+            scale=s)
+        self.close_button = GlassButton(
+            self.bg_canvas, "\u00d7", self.on_close, style="secondary",
+            font_size=17, radius=16, focusable=False, scale=s)
 
         self._chrome = None
         self._chrome_photo = None
@@ -737,8 +988,12 @@ class SorterApp:
         self._last_size = (0, 0)
 
         self.bg_canvas.bind("<Configure>", self._on_configure)
+        bind_move_resize(self.bg_canvas, root, scale=s,
+                         min_size=(min_w, min_h))
+        bind_drag(self.status, root)
         root.bind("<Key>", self.on_key)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(120, root.focus_force)
 
     # --- разметка и отрисовка
 
@@ -800,9 +1055,16 @@ class SorterApp:
                                        card[2] - card[0] - 2 * pad,
                                        card[3] - card[1] - 2 * pad))
         # статус
+        ctrl = int(round(32 * s))
+        close_x = w - m - int(round(14 * s)) - ctrl
+        ctrl_y = m + int(round(12 * s))
+        min_x = close_x - int(round(8 * s)) - ctrl
+        _place(self.min_button, chrome, (min_x, ctrl_y, ctrl, ctrl))
+        _place(self.close_button, chrome, (close_x, ctrl_y, ctrl, ctrl))
+        status_right = min_x - int(round(12 * s))
         _place(self.status, chrome,
                (m + int(round(64 * s)), m + int(round(12 * s)),
-                w - 2 * m - int(round(64 * s)) - int(round(20 * s)),
+                max(80, status_right - m - int(round(64 * s))),
                 head_h - int(round(24 * s))))
         # кнопки
         bw = max(40, (w - 2 * m - 2 * pad_x - (cols - 1) * gap) // cols)
@@ -826,6 +1088,7 @@ class SorterApp:
                                            image=self._chrome_photo)
         else:
             c.itemconfigure(self._bg_item, image=self._chrome_photo)
+        apply_rounded_region(self.root, 26 * s)
         self._last_size = (w, h)
         self.redraw()
 

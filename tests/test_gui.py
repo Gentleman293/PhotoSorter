@@ -6,7 +6,7 @@ tk = pytest.importorskip("tkinter")
 
 from conftest import make_image  # noqa: E402
 
-from photosorter import core, gui, recognition, settings  # noqa: E402
+from photosorter import core, gui, mlpack, recognition, settings  # noqa: E402
 
 pytestmark = pytest.mark.gui
 
@@ -242,3 +242,16 @@ def test_start_frame_rejects_folder_without_categories(root, tmp_path, dialogs):
                            lambda c: None)
     assert frame.collect() is None
     assert "подпапок" in dialogs["error"][0][1]
+
+
+def test_ml_window_deletes_installed_pack(root, dialogs):
+    target = mlpack.ml_dir()
+    (target / "torch").mkdir(parents=True)
+    (target / mlpack.MARKER).write_text("test", encoding="utf-8")
+    changed = []
+    window = gui.MLInstallWindow(root, on_change=lambda: changed.append(1))
+    root.update()
+    window.delete_ml()
+    assert not target.exists() and not mlpack.is_installed()
+    assert changed and "не установлена" in window.status._text
+    window.destroy()

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 import time
@@ -17,6 +18,8 @@ from pathlib import Path
 from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
+
+log = logging.getLogger(__name__)
 
 TEXT = (32, 42, 68)
 MUTED = (98, 111, 139)
@@ -344,18 +347,224 @@ def rounded_photo(image, radius=16, shadow_pad=14, shadow_alpha=100):
     return out
 
 
-def apply_window_style(window):
-    """Скруглённые углы окна Windows 11 (если система поддерживает)."""
+def _top_hwnd(window):
+    """HWND верхнего уровня окна Tk (Windows)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        frame = window.wm_frame()
+        if frame:
+            value = int(frame, 16)
+            if value:
+                return value
+    except (tk.TclError, ValueError, TypeError):
+        pass
+    try:
+        parent = ctypes.windll.user32.GetParent(
+            ctypes.c_void_p(window.winfo_id()))
+        return int(parent) if parent else int(window.winfo_id())
+    except Exception:
+        return None
+
+
+def make_frameless(window):
+    """Убирает системную рамку и заголовок; окно остаётся в панели задач."""
+    window.overrideredirect(True)
     if sys.platform != "win32":
         return
     try:
         window.update_idletasks()
-        hwnd = int(window.wm_frame(), 16)
-        pref = ctypes.c_int(2)  # DWMWCP_ROUND
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            ctypes.c_void_p(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        hwnd = _top_hwnd(window)
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                          ctypes.c_long]
+        user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_uint]
+        gwl_exstyle, gwl_style = -20, -16
+        ws_ex_appwindow, ws_ex_toolwindow = 0x00040000, 0x00000080
+        ws_minimizebox, ws_sysmenu = 0x00020000, 0x00080000
+        ex = user32.GetWindowLongW(hwnd, gwl_exstyle)
+        ex = (ex & ~ws_ex_toolwindow) | ws_ex_appwindow
+        user32.SetWindowLongW(hwnd, gwl_exstyle, ex)
+        style = user32.GetWindowLongW(hwnd, gwl_style)
+        style |= ws_minimizebox | ws_sysmenu
+        user32.SetWindowLongW(hwnd, gwl_style, style)
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
     except Exception:
+        log.exception("Не удалось оформить окно без системной рамки")
+
+
+def apply_rounded_region(window, radius):
+    """Обрезает окно по скруглённому прямоугольнику (Windows)."""
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        hwnd = _top_hwnd(window)
+        if not hwnd:
+            return
+        w, h = window.winfo_width(), window.winfo_height()
+        if w < 8 or h < 8:
+            return
+        gdi = ctypes.windll.gdi32
+        user32 = ctypes.windll.user32
+        gdi.CreateRoundRectRgn.restype = ctypes.c_void_p
+        gdi.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+        gdi.DeleteObject.restype = ctypes.c_int
+        gdi.DeleteObject.argtypes = [ctypes.c_void_p]
+        user32.SetWindowRgn.restype = ctypes.c_int
+        user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_int]
+        r = max(0, int(round(radius)))
+        region = gdi.CreateRoundRectRgn(0, 0, int(w) + 1, int(h) + 1,
+                                        r * 2, r * 2)
+        if region and not user32.SetWindowRgn(hwnd, region, True):
+            gdi.DeleteObject(region)
+    except Exception:
+        log.debug("Не удалось скруглить окно", exc_info=True)
+
+
+def minimize_window(window):
+    """Сворачивает окно без системной рамки (остаётся кнопка в панели задач)."""
+    if sys.platform == "win32":
+        try:
+            hwnd = _top_hwnd(window)
+            if hwnd:
+                user32 = ctypes.windll.user32
+                user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                user32.ShowWindow(ctypes.c_void_p(hwnd), 6)  # SW_MINIMIZE
+                return
+        except Exception:
+            pass
+    try:
+        window.iconify()
+    except tk.TclError:
         pass
+
+
+def center_window(window, width, height, parent=None):
+    """Ставит окно по центру экрана или родительского окна."""
+    try:
+        sw, sh = window.winfo_screenwidth(), window.winfo_screenheight()
+        x, y = (sw - width) // 2, (sh - height) // 2
+        if parent is not None:
+            try:
+                px, py = parent.winfo_rootx(), parent.winfo_rooty()
+                pw, ph = parent.winfo_width(), parent.winfo_height()
+                if pw > 50 and ph > 50:
+                    x = px + (pw - width) // 2
+                    y = py + (ph - height) // 2
+            except tk.TclError:
+                pass
+        x = max(0, min(x, max(0, sw - width)))
+        y = max(0, min(y, max(0, sh - height - 48)))
+        window.geometry(f"{int(width)}x{int(height)}+{int(x)}+{int(y)}")
+    except tk.TclError:
+        pass
+
+
+def bind_drag(widget, window):
+    """Перетаскивание окна за указанный виджет (шапку/фон)."""
+    state = {"dx": 0, "dy": 0, "active": False}
+
+    def press(event):
+        state["dx"] = event.x_root - window.winfo_x()
+        state["dy"] = event.y_root - window.winfo_y()
+        state["active"] = True
+
+    def move(event):
+        if state["active"]:
+            window.geometry(
+                f"+{event.x_root - state['dx']}+{event.y_root - state['dy']}")
+
+    def release(_event=None):
+        state["active"] = False
+
+    widget.bind("<ButtonPress-1>", press, add="+")
+    widget.bind("<B1-Motion>", move, add="+")
+    widget.bind("<ButtonRelease-1>", release, add="+")
+
+
+def bind_move_resize(canvas, window, scale=1.0, min_size=(800, 560),
+                     edge=8):
+    """Перетаскивание окна за фон и изменение размера за края/углы."""
+    state = {"mode": None, "dx": 0, "dy": 0, "x": 0, "y": 0, "w": 0, "h": 0,
+             "sx": 0, "sy": 0, "left": False, "right": False,
+             "top": False, "bottom": False}
+
+    def edges_at(event):
+        w, h = window.winfo_width(), window.winfo_height()
+        e = max(4, int(round(edge * scale)))
+        left, right = event.x <= e, event.x >= w - e
+        top, bottom = event.y <= e, event.y >= h - e
+        return left, right, top, bottom
+
+    def press(event):
+        left, right, top, bottom = edges_at(event)
+        if left or right or top or bottom:
+            state.update(mode="resize", left=left, right=right, top=top,
+                         bottom=bottom, sx=event.x_root, sy=event.y_root,
+                         x=window.winfo_x(), y=window.winfo_y(),
+                         w=window.winfo_width(), h=window.winfo_height())
+        else:
+            state.update(mode="move",
+                         dx=event.x_root - window.winfo_x(),
+                         dy=event.y_root - window.winfo_y())
+
+    def motion(event):
+        mode = state["mode"]
+        if mode == "move":
+            window.geometry(
+                f"+{event.x_root - state['dx']}+{event.y_root - state['dy']}")
+        elif mode == "resize":
+            dx = event.x_root - state["sx"]
+            dy = event.y_root - state["sy"]
+            x, y, w, h = state["x"], state["y"], state["w"], state["h"]
+            min_w, min_h = min_size
+            if state["right"]:
+                w = max(min_w, w + dx)
+            if state["bottom"]:
+                h = max(min_h, h + dy)
+            if state["left"]:
+                new_w = max(min_w, w - dx)
+                x += w - new_w
+                w = new_w
+            if state["top"]:
+                new_h = max(min_h, h - dy)
+                y += h - new_h
+                h = new_h
+            window.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+
+    def release(_event=None):
+        state["mode"] = None
+
+    def hover(event):
+        left, right, top, bottom = edges_at(event)
+        cursor = ""
+        if (left and top) or (right and bottom):
+            cursor = "size_nw_se"
+        elif (right and top) or (left and bottom):
+            cursor = "size_ne_sw"
+        elif left or right:
+            cursor = "size_we"
+        elif top or bottom:
+            cursor = "size_ns"
+        try:
+            canvas.configure(cursor=cursor)
+        except tk.TclError:
+            pass
+
+    canvas.bind("<ButtonPress-1>", press, add="+")
+    canvas.bind("<B1-Motion>", motion, add="+")
+    canvas.bind("<ButtonRelease-1>", release, add="+")
+    canvas.bind("<Motion>", hover, add="+")
 
 
 class GlassButton(tk.Canvas):
@@ -523,7 +732,7 @@ class GlassButton(tk.Canvas):
         enabled, style = self._enabled, self._style
         hover = self._hover and enabled
         pressed = self._pressed and enabled
-        accent_face = style == "primary" or (
+        accent_face = style in ("primary", "danger") or (
             self._prominent and style in ("secondary", "category") and enabled)
         gx, top, bottom = int(round(2.0 * s)), int(round(1.0 * s)), int(round(4.5 * s))
         fx0, fy0, fx1, fy1 = gx, top, w - gx, h - bottom
@@ -540,16 +749,29 @@ class GlassButton(tk.Canvas):
             sh = sh.filter(ImageFilter.GaussianBlur(max(1.0, 2.6 * s)))
             alpha = 100 if accent_face else (50 if enabled else 22)
             sh = sh.point(lambda v: int(v * alpha / 255))
-            _paste_color(img, (0, 0), (86, 74, 214) if accent_face
-                         else (40, 55, 110), sh)
+            if style == "danger":
+                shadow_color = (176, 48, 72)
+            elif accent_face:
+                shadow_color = (86, 74, 214)
+            else:
+                shadow_color = (40, 55, 110)
+            _paste_color(img, (0, 0), shadow_color, sh)
         mask = _rounded(fw, fh, r, ss=4)
         if accent_face:
-            if pressed:
-                c_top, c_bottom = (88, 100, 236), (120, 84, 222)
-            elif hover:
-                c_top, c_bottom = (122, 136, 255), (156, 114, 255)
+            if style == "danger":
+                if pressed:
+                    c_top, c_bottom = (222, 58, 86), (196, 40, 70)
+                elif hover:
+                    c_top, c_bottom = (255, 132, 148), (250, 88, 114)
+                else:
+                    c_top, c_bottom = (250, 106, 124), (236, 62, 94)
             else:
-                c_top, c_bottom = (107, 120, 255), (140, 98, 250)
+                if pressed:
+                    c_top, c_bottom = (88, 100, 236), (120, 84, 222)
+                elif hover:
+                    c_top, c_bottom = (122, 136, 255), (156, 114, 255)
+                else:
+                    c_top, c_bottom = (107, 120, 255), (140, 98, 250)
             face = _vertical_gradient(fw, fh, c_top, c_bottom).convert("RGBA")
             gloss = Image.new("RGBA", (fw, fh), (255, 255, 255, 255))
             gloss.putalpha(_sheen(fw, fh, 58))

@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from photosorter import mlpack
+from photosorter import mlpack, settings
 
 BASE = "https://example.invalid/pack"
 
@@ -127,3 +127,51 @@ def test_uninstall_removes_pack(server, tmp_path, home):
     mlpack.install(make_pack(served, tmp_path), base=base)
     mlpack.uninstall()
     assert not mlpack.is_installed() and not mlpack.ml_dir().exists()
+
+
+def test_custom_parent_install_and_uninstall(server, tmp_path, home,
+                                             monkeypatch):
+    served, base = server
+    manifest = make_pack(served, tmp_path)
+    monkeypatch.setattr(mlpack, "TARGET_FREE_BYTES", 0)
+    parent = tmp_path / "models"
+    parent.mkdir()
+    target = mlpack.set_ml_parent(parent)
+    assert target == parent / mlpack.SUBDIR
+    assert mlpack.ml_dir() == target
+    assert settings.Settings.load().ml_parent == str(parent)
+    mlpack.install(manifest, base=base)
+    assert mlpack.is_installed()
+    assert (target / "torch" / "__init__.py").is_file()
+    assert mlpack.uninstall() is True
+    assert not target.exists() and not mlpack.is_installed()
+    mlpack.set_ml_parent(None)
+    assert settings.Settings.load().ml_parent == ""
+
+
+def test_set_parent_accepts_package_folder_name(tmp_path, home):
+    parent = tmp_path / "ai"
+    package = parent / mlpack.SUBDIR
+    package.mkdir(parents=True)
+    assert mlpack.set_ml_parent(package) == package
+    assert mlpack.ml_parent() == parent
+
+
+def test_uninstall_refuses_foreign_folder(tmp_path, home):
+    target = mlpack.ml_dir()
+    (target / "torch").mkdir(parents=True)
+    (target / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(OSError, match="удаление отменено"):
+        mlpack.uninstall()
+    assert (target / "keep.txt").exists()
+
+
+def test_install_refuses_non_empty_folder(server, tmp_path, home):
+    served, base = server
+    manifest = make_pack(served, tmp_path)
+    target = mlpack.ml_dir()
+    target.mkdir(parents=True)
+    (target / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(OSError, match="не пуста"):
+        mlpack.install(manifest, base=base)
+    assert (target / "keep.txt").exists()

@@ -53,6 +53,7 @@ class Settings:
     by_name: bool = True      # сначала сортировать по названию файла
     use_neural: bool = True   # использовать нейросеть, если она установлена
     auto_delay_ms: int = 300  # пауза между фото в режиме авто
+    ml_parent: str = ""       # папка для нейросети ("" - папка данных программы)
 
     @classmethod
     def load(cls, path=None):

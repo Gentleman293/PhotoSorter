@@ -1,5 +1,5 @@
 ; Установщик PhotoSorter (Inno Setup 6). Сначала соберите программу (build.ps1).
-#define AppVersion "1.2.0"
+#define AppVersion "1.3.0"
 
 [Setup]
 AppId={{A576D8B2-634B-488C-89F7-8CFB71A735DE}

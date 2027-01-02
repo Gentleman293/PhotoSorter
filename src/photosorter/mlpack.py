@@ -1,9 +1,13 @@
-"""Дополнительный пакет нейросети: загрузка с GitHub Releases, проверка, подключение.
+"""Дополнительный пакет нейросети: загрузка, проверка, подключение, удаление.
 
 Пакет (torch, torchvision, transformers, библиотеки CUDA) весит около 3,5 ГБ,
 поэтому выкладывается на GitHub частями меньше 2 ГБ. Программа скачивает части,
-проверяет контрольные суммы, склеивает архив, распаковывает его в папку данных
-и подключает при следующих запусках.
+проверяет контрольные суммы, склеивает архив, распаковывает его и подключает
+при следующих запусках.
+
+Пользователь может выбрать папку для нейросети: тогда пакет ставится в
+<выбранная папка>/PhotoSorter-ML. Если папка не выбрана, используется
+папка данных программы (data_dir()/ml).
 """
 import hashlib
 import json
@@ -25,6 +29,9 @@ RELEASE_BASE = "https://github.com/Gentleman293/photosorter/releases/download/ml
 MANIFEST_URL = f"{RELEASE_BASE}/manifest.json"
 # Нужно для загрузки, склейки и распаковки (архив хранится вместе с частями)
 NEEDED_FREE_BYTES = 14 * 1024**3
+# Сколько места нужно на диске, куда распаковывается сама нейросеть
+TARGET_FREE_BYTES = 8 * 1024**3
+SUBDIR = "PhotoSorter-ML"
 MARKER = ".installed"
 _dll_handles = []  # ссылки на add_dll_directory, иначе Windows их сбросит
 
@@ -33,12 +40,49 @@ class Cancelled(Exception):
     """Пользователь отменил установку."""
 
 
-def ml_dir():
+def default_ml_dir():
+    """Стандартное место нейросети (совместимо с прежними версиями)."""
     return settings.data_dir() / "ml"
 
 
-def is_installed():
-    base = ml_dir()
+def ml_parent():
+    """Выбранная пользователем папка для нейросети или None."""
+    parent = (settings.Settings.load().ml_parent or "").strip()
+    return Path(parent) if parent else None
+
+
+def ml_dir():
+    parent = ml_parent()
+    if parent is None:
+        return default_ml_dir()
+    return parent / SUBDIR
+
+
+def set_ml_parent(parent):
+    """Запоминает папку, внутри которой будет создана PhotoSorter-ML.
+
+    None или пустая строка возвращают стандартное расположение. Если выбрана
+    сама папка PhotoSorter-ML, используется её родитель.
+    """
+    cfg = settings.Settings.load()
+    if parent is None or not str(parent).strip():
+        cfg.ml_parent = ""
+        cfg.save()
+        return ml_dir()
+    path = Path(parent)
+    if path.name.casefold() == SUBDIR.casefold():
+        path = path.parent
+    try:
+        same = path.resolve() == settings.data_dir().resolve()
+    except OSError:
+        same = False
+    cfg.ml_parent = "" if same else str(path)
+    cfg.save()
+    return ml_dir()
+
+
+def is_installed(path=None):
+    base = Path(path) if path is not None else ml_dir()
     return (base / MARKER).is_file() and (base / "torch").is_dir()
 
 
@@ -64,7 +108,37 @@ def activate():
 
 
 def uninstall():
-    shutil.rmtree(ml_dir(), ignore_errors=True)
+    """Удаляет установленный пакет нейросети. Возвращает True, если удалил.
+
+    Удаляется только папка с маркером .installed, который ставит программа:
+    чужие каталоги (если путь в настройках поменяли вручную) не трогаем.
+    """
+    target = ml_dir()
+    if not target.exists():
+        return False
+    if not (target / MARKER).is_file():
+        raise OSError(f"Папка {target} не является установленной нейросетью "
+                      "PhotoSorter — удаление отменено.")
+    try:
+        resolved = target.resolve()
+        home = Path.home().resolve()
+        data = settings.data_dir().resolve()
+        root_dir = Path(resolved.anchor)
+    except OSError:
+        resolved, home, data, root_dir = target, None, None, None
+    if resolved in (home, data, root_dir) or resolved.parent == resolved:
+        raise OSError(f"Нельзя удалить папку {target}: выберите другое место "
+                      "для нейросети.")
+    shutil.rmtree(target)
+    log.info("Пакет нейросети удалён: %s", target)
+    return True
+
+
+def _existing_ancestor(path):
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return probe
 
 
 def fetch_manifest(url=MANIFEST_URL):
@@ -102,10 +176,26 @@ def _download(url, dest, expected_sha, progress, cancel, done, total):
 def install(manifest, progress=print, cancel=None, base=RELEASE_BASE):
     """Скачивает и распаковывает пакет. Бросает исключение при ошибке."""
     cancel = cancel or threading.Event()
+    target_dir = ml_dir()
+    if target_dir.exists():
+        if not target_dir.is_dir():
+            raise OSError(f"Путь {target_dir} занят файлом. "
+                          "Выберите другую папку для нейросети.")
+        if any(target_dir.iterdir()) and not (target_dir / MARKER).is_file():
+            raise OSError(f"Папка {target_dir} уже не пуста. "
+                          "Выберите другую папку для нейросети.")
     free = shutil.disk_usage(settings.data_dir()).free
     if free < NEEDED_FREE_BYTES:
         raise OSError("Нужно около 14 ГБ свободного места на диске с профилем, "
                       f"сейчас свободно {free / 1024**3:.1f} ГБ")
+    probe = _existing_ancestor(target_dir)
+    try:
+        free_target = shutil.disk_usage(probe).free
+    except OSError:
+        free_target = None
+    if free_target is not None and free_target < TARGET_FREE_BYTES:
+        raise OSError("Нужно около 8 ГБ свободного места на диске с папкой "
+                      f"нейросети, сейчас свободно {free_target / 1024**3:.1f} ГБ")
 
     stage = settings.data_dir() / "ml_download"
     shutil.rmtree(stage, ignore_errors=True)
@@ -129,13 +219,15 @@ def install(manifest, progress=print, cancel=None, base=RELEASE_BASE):
             raise ValueError("архив повреждён, повторите установку")
 
         progress("Распаковка (это займёт несколько минут)...")
-        target_dir = ml_dir()
-        shutil.rmtree(target_dir, ignore_errors=True)
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True)
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(target_dir)
+        # Маркер пишем до распаковки: если она прервётся, папку можно будет
+        # безопасно заменить при следующей попытке.
         (target_dir / MARKER).write_text(manifest.get("version", VERSION),
                                          encoding="utf-8")
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(target_dir)
         log.info("Пакет нейросети установлен: %s", target_dir)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

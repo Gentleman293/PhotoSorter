@@ -17,6 +17,12 @@ def test_roundtrip(home):
     assert settings.settings_file().parent == home
 
 
+def test_ml_parent_roundtrip(home):
+    cfg = settings.Settings(ml_parent="E:/models")
+    cfg.save()
+    assert settings.Settings.load().ml_parent == "E:/models"
+
+
 def test_bad_values_are_ignored(home):
     settings.settings_file().write_text(json.dumps({
         "root_dir": 5, "by_name": "yes", "auto_delay_ms": 99999,
