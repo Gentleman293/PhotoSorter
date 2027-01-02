@@ -461,7 +461,14 @@ class TrainWindow(tk.Toplevel):
         self.bg.bind("<Configure>", self._on_configure)
         bind_drag(self.bg, self)
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self.after(120, self.focus_force)
+        self.after(120, self._focus_soon)
+
+    def _focus_soon(self):
+        try:
+            if self.winfo_exists():
+                self.focus_force()
+        except tk.TclError:
+            pass
 
     def destroy(self):
         if self._job is not None:
@@ -639,7 +646,14 @@ class MLInstallWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._update_status()
         self.write("Здесь появится ход установки и удаления.")
-        self.after(120, self.focus_force)
+        self.after(120, self._focus_soon)
+
+    def _focus_soon(self):
+        try:
+            if self.winfo_exists():
+                self.focus_force()
+        except tk.TclError:
+            pass
 
     def _update_status(self):
         if self.thread and self.thread.is_alive():
@@ -700,9 +714,9 @@ class MLInstallWindow(tk.Toplevel):
         busy = bool(self.thread and self.thread.is_alive())
         line_h = int(round(12.5 * s * 1.45))
         if not installed:
-            hint = ("Загрузится около 3,5 ГБ; на диске с профилем нужно около "
-                    "14 ГБ свободно и интернет. Драйвер видеокарты NVIDIA "
-                    "должен быть установлен отдельно.")
+            hint = ("Загрузится около 3,5 ГБ; на диске, куда устанавливается "
+                    "нейросеть, нужно около 10 ГБ свободно и интернет. "
+                    "Драйвер видеокарты NVIDIA должен быть установлен отдельно.")
             for line in wrap_text(hint, f_hint, right - left):
                 _draw(chrome, (left, y), line, f_hint, MUTED)
                 y += line_h
@@ -800,6 +814,8 @@ class MLInstallWindow(tk.Toplevel):
             return
         parent = mlpack.ml_parent()
         initial = str(parent or settings.data_dir())
+        if not Path(initial).is_dir():
+            initial = str(settings.data_dir())
         path = filedialog.askdirectory(
             parent=self,
             title="Куда установить нейросеть (в папке будет создана "
@@ -871,6 +887,14 @@ class MLInstallWindow(tk.Toplevel):
             except Exception as error:
                 log.exception("Установка нейросети не удалась")
                 self.events.put(f"Ошибка: {error}")
+                try:
+                    partial = mlpack.has_partial_download()
+                except Exception:
+                    partial = False
+                if partial:
+                    self.events.put("Части загрузки сохранены — нажмите "
+                                    "«Установить» ещё раз, загрузка продолжится "
+                                    "с места остановки.")
 
         self.thread = threading.Thread(target=work, daemon=True)
         self.thread.start()
@@ -894,7 +918,8 @@ class MLInstallWindow(tk.Toplevel):
         if self.thread and self.thread.is_alive():
             self.after(200, self.poll)
             return
-        self.stop_button.config(state="disabled")
+        self.stop_button.state(["disabled"])
+        self.start_button.state(["!disabled"])
         self._after_change()
 
     def _after_change(self):

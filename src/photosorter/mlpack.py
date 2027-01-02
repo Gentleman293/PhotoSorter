@@ -5,9 +5,9 @@
 проверяет контрольные суммы, склеивает архив, распаковывает его и подключает
 при следующих запусках.
 
-Пользователь может выбрать папку для нейросети: тогда пакет ставится в
-<выбранная папка>/PhotoSorter-ML. Если папка не выбрана, используется
-папка данных программы (data_dir()/ml).
+Временные файлы загрузки хранятся рядом с папкой нейросети — на том же диске,
+который выбрал пользователь, чтобы не занимать диск профиля. Если папка не
+выбрана, используется папка данных программы (data_dir()/ml).
 """
 import hashlib
 import json
@@ -16,6 +16,8 @@ import os
 import shutil
 import sys
 import threading
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -27,10 +29,11 @@ log = logging.getLogger(__name__)
 VERSION = "1.1.0"
 RELEASE_BASE = "https://github.com/Gentleman293/photosorter/releases/download/ml-v1.1.0"
 MANIFEST_URL = f"{RELEASE_BASE}/manifest.json"
-# Нужно для загрузки, склейки и распаковки (архив хранится вместе с частями)
-NEEDED_FREE_BYTES = 14 * 1024**3
-# Сколько места нужно на диске, куда распаковывается сама нейросеть
-TARGET_FREE_BYTES = 8 * 1024**3
+# Запас свободного места на диске с папкой нейросети для распаковки
+# (распакованный пакет занимает около 5,6 ГБ).
+EXTRACT_FREE_BYTES = 6 * 1024**3
+CHUNK = 1 << 20
+DOWNLOAD_ATTEMPTS = 5
 SUBDIR = "PhotoSorter-ML"
 MARKER = ".installed"
 _dll_handles = []  # ссылки на add_dll_directory, иначе Windows их сбросит
@@ -81,6 +84,20 @@ def set_ml_parent(parent):
     return ml_dir()
 
 
+def stage_dir(target=None):
+    """Временная папка загрузки — рядом с папкой нейросети (на том же диске)."""
+    folder = Path(target) if target is not None else ml_dir()
+    return folder.parent / (folder.name + "_download")
+
+
+def has_partial_download(target=None):
+    stage = stage_dir(target)
+    try:
+        return stage.is_dir() and any(stage.iterdir())
+    except OSError:
+        return False
+
+
 def is_installed(path=None):
     base = Path(path) if path is not None else ml_dir()
     return (base / MARKER).is_file() and (base / "torch").is_dir()
@@ -129,7 +146,9 @@ def uninstall():
     if resolved in (home, data, root_dir) or resolved.parent == resolved:
         raise OSError(f"Нельзя удалить папку {target}: выберите другое место "
                       "для нейросети.")
+    stage = stage_dir(target)
     shutil.rmtree(target)
+    shutil.rmtree(stage, ignore_errors=True)
     log.info("Пакет нейросети удалён: %s", target)
     return True
 
@@ -149,28 +168,115 @@ def fetch_manifest(url=MANIFEST_URL):
 def _sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
+        for chunk in iter(lambda: f.read(CHUNK), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def _download(url, dest, expected_sha, progress, cancel, done, total):
+def _part_ok(path, part):
+    try:
+        return (path.is_file()
+                and path.stat().st_size == int(part["size"])
+                and _sha256_file(path) == part["sha256"])
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _wait(cancel, seconds):
+    end = time.monotonic() + seconds
+    while True:
+        if cancel.is_set():
+            raise Cancelled()
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(0.2, left))
+
+
+def _download(url, dest, expected_sha, progress, cancel, done, total,
+              expected_size=None, attempts=DOWNLOAD_ATTEMPTS):
+    """Скачивает файл с докачкой и повторами. Возвращает общий прогресс."""
     tmp = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url, timeout=60) as response, open(tmp, "wb") as f:
-        while True:
-            if cancel.is_set():
-                raise Cancelled()
-            chunk = response.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            progress(f"Загрузка: {done / total:.0%}")
-    if _sha256_file(tmp) != expected_sha:
-        tmp.unlink(missing_ok=True)
-        raise ValueError(f"файл {dest.name} повреждён при загрузке, повторите")
-    tmp.replace(dest)
-    return done
+    base = done
+    last_error = None
+
+    def report(done_now):
+        progress(f"Загрузка: {min(1.0, done_now / total):.0%}")
+
+    for attempt in range(attempts):
+        if cancel.is_set():
+            raise Cancelled()
+        try:
+            have = tmp.stat().st_size if tmp.exists() else 0
+            if expected_size is not None and have > expected_size:
+                tmp.unlink(missing_ok=True)
+                have = 0
+            if expected_size is not None and have == expected_size and have > 0:
+                if _sha256_file(tmp) == expected_sha:
+                    tmp.replace(dest)
+                    return base + have
+                tmp.unlink(missing_ok=True)
+                have = 0
+            headers = {"User-Agent": "PhotoSorter"}
+            if have > 0:
+                headers["Range"] = f"bytes={have}-"
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=60) as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = (response.getcode() if hasattr(response, "getcode")
+                              else 200)
+                if have > 0 and status == 206:
+                    mode = "ab"
+                else:
+                    mode = "wb"
+                    have = 0
+                with open(tmp, mode) as f:
+                    while True:
+                        if cancel.is_set():
+                            raise Cancelled()
+                        chunk = response.read(CHUNK)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        have += len(chunk)
+                        if expected_size is not None and have > expected_size:
+                            raise ValueError(
+                                f"файл {dest.name} больше ожидаемого размера")
+                        report(base + have)
+            if expected_size is not None and have < expected_size:
+                raise IOError(f"загрузка прервана: получено {have} из "
+                              f"{expected_size} байт")
+            if _sha256_file(tmp) != expected_sha:
+                tmp.unlink(missing_ok=True)
+                raise ValueError(f"файл {dest.name} повреждён при загрузке")
+            tmp.replace(dest)
+            report(base + have)
+            return base + have
+        except Cancelled:
+            raise
+        except urllib.error.HTTPError as error:
+            last_error = error
+            if error.code == 416:
+                tmp.unlink(missing_ok=True)
+            elif error.code in (404, 410):
+                raise ValueError(
+                    f"файл {dest.name} не найден на GitHub (код {error.code}). "
+                    "Проверьте подключение к интернету или повторите позже."
+                ) from error
+            elif error.code not in (403, 408, 425, 429, 500, 502, 503, 504):
+                raise OSError(f"Не удалось скачать {dest.name}: {error}") from error
+        except ValueError:
+            raise  # повреждённый файл или неверный размер — повтор не поможет
+        except Exception as error:  # обрыв соединения, таймаут и т.п.
+            last_error = error
+        if attempt + 1 < attempts:
+            delay = min(8.0, 1.5 * (2 ** attempt))
+            progress(f"Сбой загрузки, повтор через {delay:.0f} с "
+                     f"({attempt + 1} из {attempts - 1})...")
+            _wait(cancel, delay)
+    raise OSError(f"Не удалось скачать {dest.name} после {attempts} попыток: "
+                  f"{last_error}")
 
 
 def install(manifest, progress=print, cancel=None, base=RELEASE_BASE):
@@ -184,50 +290,95 @@ def install(manifest, progress=print, cancel=None, base=RELEASE_BASE):
         if any(target_dir.iterdir()) and not (target_dir / MARKER).is_file():
             raise OSError(f"Папка {target_dir} уже не пуста. "
                           "Выберите другую папку для нейросети.")
-    free = shutil.disk_usage(settings.data_dir()).free
-    if free < NEEDED_FREE_BYTES:
-        raise OSError("Нужно около 14 ГБ свободного места на диске с профилем, "
-                      f"сейчас свободно {free / 1024**3:.1f} ГБ")
-    probe = _existing_ancestor(target_dir)
+    parts = list(manifest.get("parts") or [])
+    if not parts:
+        raise ValueError("В описании пакета нет частей для загрузки")
+    total = sum(int(part["size"]) for part in parts)
+    stage = stage_dir(target_dir)
+    archive = stage / "ml.zip"
+    archive_sha = manifest.get("sha256", "")
+    archive_ok = archive.is_file() and _sha256_file(archive) == archive_sha
+
+    done = 0
+    if not archive_ok:
+        for part in parts:
+            if _part_ok(stage / part["name"], part):
+                done += int(part["size"])
+    remaining = max(0, total - done)
+    required = (EXTRACT_FREE_BYTES if archive_ok
+                else remaining + EXTRACT_FREE_BYTES)
+    probe = _existing_ancestor(stage)
+    if not probe.exists():
+        raise OSError(f"Диск {probe} недоступен. Подключите его или выберите "
+                      "другую папку для нейросети.")
     try:
-        free_target = shutil.disk_usage(probe).free
+        free = shutil.disk_usage(probe).free
     except OSError:
-        free_target = None
-    if free_target is not None and free_target < TARGET_FREE_BYTES:
-        raise OSError("Нужно около 8 ГБ свободного места на диске с папкой "
-                      f"нейросети, сейчас свободно {free_target / 1024**3:.1f} ГБ")
+        free = None
+    if free is not None and free < required:
+        root = Path(probe.anchor) if probe.anchor else probe
+        raise OSError(
+            f"Недостаточно свободного места на диске {root}: нужно около "
+            f"{required / 1024**3:.1f} ГБ, сейчас свободно "
+            f"{free / 1024**3:.1f} ГБ. Выберите папку на диске со свободным "
+            "местом. Временные файлы загрузки хранятся на том же диске, что и "
+            "папка нейросети.")
 
-    stage = settings.data_dir() / "ml_download"
-    shutil.rmtree(stage, ignore_errors=True)
-    stage.mkdir(parents=True)
+    success = False
     try:
-        total = sum(part["size"] for part in manifest["parts"])
-        done, part_files = 0, []
-        for part in manifest["parts"]:
-            target = stage / part["name"]
-            done = _download(f"{base}/{part['name']}", target, part["sha256"],
-                             progress, cancel, done, total)
-            part_files.append(target)
-
-        progress("Сборка архива...")
-        archive = stage / "ml.zip"
-        with open(archive, "wb") as joined:
-            for part in part_files:
-                with open(part, "rb") as src:
-                    shutil.copyfileobj(src, joined, 1 << 20)
-        if _sha256_file(archive) != manifest["sha256"]:
-            raise ValueError("архив повреждён, повторите установку")
+        if archive_ok:
+            for part in parts:
+                (stage / part["name"]).unlink(missing_ok=True)
+                (stage / (part["name"] + ".part")).unlink(missing_ok=True)
+        else:
+            stage.mkdir(parents=True, exist_ok=True)
+            archive.unlink(missing_ok=True)
+            if done:
+                progress(f"Загрузка: {done / total:.0%}")
+            for part in parts:
+                if cancel.is_set():
+                    raise Cancelled()
+                dest = stage / part["name"]
+                if _part_ok(dest, part):
+                    continue
+                dest.unlink(missing_ok=True)
+                done = _download(f"{base}/{part['name']}", dest, part["sha256"],
+                                 progress, cancel, done, total,
+                                 expected_size=int(part["size"]))
+            progress("Сборка архива...")
+            with open(archive, "wb") as joined:
+                for part in parts:
+                    if cancel.is_set():
+                        raise Cancelled()
+                    src_path = stage / part["name"]
+                    with open(src_path, "rb") as src:
+                        shutil.copyfileobj(src, joined, CHUNK)
+                    # Части больше не нужны: удаляем, чтобы не занимать диск дважды.
+                    try:
+                        src_path.unlink()
+                    except OSError:
+                        pass
+            if _sha256_file(archive) != archive_sha:
+                archive.unlink(missing_ok=True)
+                raise ValueError("архив повреждён, повторите установку")
 
         progress("Распаковка (это займёт несколько минут)...")
         if target_dir.exists():
             shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True)
-        # Маркер пишем до распаковки: если она прервётся, папку можно будет
-        # безопасно заменить при следующей попытке.
-        (target_dir / MARKER).write_text(manifest.get("version", VERSION),
-                                         encoding="utf-8")
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(target_dir)
+        try:
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(target_dir)
+            (target_dir / MARKER).write_text(manifest.get("version", VERSION),
+                                             encoding="utf-8")
+        except BaseException:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise
+        success = True
         log.info("Пакет нейросети установлен: %s", target_dir)
-    finally:
+    except Cancelled:
         shutil.rmtree(stage, ignore_errors=True)
+        raise
+    finally:
+        if success:
+            shutil.rmtree(stage, ignore_errors=True)

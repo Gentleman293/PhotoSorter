@@ -255,3 +255,19 @@ def test_ml_window_deletes_installed_pack(root, dialogs):
     assert not target.exists() and not mlpack.is_installed()
     assert changed and "не установлена" in window.status._text
     window.destroy()
+
+
+def test_ml_window_reenables_install_after_error(root, dialogs, monkeypatch):
+    def broken(*_a, **_k):
+        raise RuntimeError("сеть недоступна")
+
+    monkeypatch.setattr(gui.mlpack, "fetch_manifest", broken)
+    window = gui.MLInstallWindow(root)
+    root.update()
+    window.begin()
+    assert pump(root, lambda: window.start_button.state() == ("!disabled",),
+                timeout=3)
+    assert window.stop_button.state() == ("disabled",)
+    assert any("сеть недоступна" in text for _title, text in dialogs["warn"]) \
+        or "Ошибка" in window.text.get("1.0", "end")
+    window.destroy()
